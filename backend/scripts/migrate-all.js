@@ -212,6 +212,11 @@ const migrations = [
     migrate: migrateIpamV6Backfill,
   },
   {
+    name: 'IPAM 整数字段改字符串存储',
+    description: 'subnets.startInt/endInt 与 ip_addresses.ipInt128 由 DECIMAL(39,0) 改为字符串列（SQLite 下 DECIMAL 超大整数写入即失真），并从 cidr/ipAddress 重算回填',
+    migrate: migrateIpamDecimalToString,
+  },
+  {
     name: 'IPAM 在线探测字段',
     description: 'ip_addresses 表新增 probeStatus/probeMethod/probeLatency/probeLastCheckedAt 在线探测字段',
     migrate: migrateIpProbeFields,
@@ -2107,6 +2112,252 @@ async function migrateIpDeviceBindingFields() {
   } catch (_) { /* 字段可能还没完全就绪 */ }
 
   console.log('    IP-设备关联字段迁移完成');
+}
+
+// ==================== IPAM 整数字段改字符串存储 ====================
+
+/**
+ * 判断 SQLite 列声明类型是否已是文本亲和（VARCHAR/CHAR/TEXT/CLOB 均含这些子串）
+ */
+function isSqliteTextType(typeToken) {
+  return /CHAR|TEXT|CLOB/i.test(typeToken || '');
+}
+
+/**
+ * SQLite 重建表：将目标列声明类型改为 TEXT（SQLite 无 ALTER COLUMN）
+ * 流程：读 sqlite_master DDL → 替换列类型 → 建临时表 → 搬数据 → 删旧表 → 改名 → 重建普通索引
+ * 幂等：目标列均已是文本类型时直接返回，不重建
+ * 注：PRAGMA foreign_keys 必须在事务外切换（事务内是 no-op），与本项目既有重建模式一致
+ * @param {string} table - 表名
+ * @param {string[]} targetCols - 需要强制改为 TEXT 的列
+ * @returns {Promise<boolean>} 是否实际执行了重建
+ */
+async function sqliteRebuildColumnsAsText(table, targetCols) {
+  const tbl = await sequelize.query(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+    { replacements: [table], type: sequelize.QueryTypes.SELECT }
+  );
+  if (!tbl.length || !tbl[0].sql) {
+    console.log(`    未找到 ${table} 表 DDL，跳过`);
+    return false;
+  }
+
+  let ddl = tbl[0].sql;
+  const changedCols = [];
+  for (const col of targetCols) {
+    // 匹配列定义：分隔符(空白/括号/逗号) + 可选引号 + 列名 + 类型[(长度)]，仅替换类型词
+    const re = new RegExp(`([\\s(,]|^)(["']?)${col}\\2\\s+([A-Za-z]+(?:\\s*\\([^)]*\\))?)`, 'gim');
+    ddl = ddl.replace(re, (m, sep, quote, typeToken) => {
+      if (isSqliteTextType(typeToken)) return m;
+      if (!changedCols.includes(col)) changedCols.push(col);
+      return `${sep}${quote}${col}${quote} TEXT`;
+    });
+  }
+  if (changedCols.length === 0) {
+    console.log(`    ${table} 目标列已是文本类型，跳过重建`);
+    return false;
+  }
+  console.log(`    ${table} 需重建，改为 TEXT 的列: ${changedCols.join(', ')}`);
+
+  // 收集普通索引 DDL（PK/UNIQUE 自动索引随表 DDL 一并重建）
+  const idxRows = await sequelize.query(
+    "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+    { replacements: [table], type: sequelize.QueryTypes.SELECT }
+  );
+
+  const tmpTable = `${table}__strfix`;
+  const tmpDdl = ddl.replace(
+    new RegExp(`(CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?)["']?${table}["']?`, 'i'),
+    `$1"${tmpTable}"`
+  );
+  if (tmpDdl === ddl) {
+    throw new Error(`无法在 ${table} 的 DDL 中替换表名，中止`);
+  }
+
+  await sequelize.query('PRAGMA foreign_keys = OFF');
+  try {
+    await sequelize.query(`DROP TABLE IF EXISTS "${tmpTable}"`);
+    await sequelize.query(tmpDdl);
+    await sequelize.query(`INSERT INTO "${tmpTable}" SELECT * FROM "${table}"`);
+    await sequelize.query(`DROP TABLE "${table}"`);
+    await sequelize.query(`ALTER TABLE "${tmpTable}" RENAME TO "${table}"`);
+    for (const idx of idxRows) {
+      await sequelize.query(idx.sql);
+    }
+    console.log(`    ${table} 重建完成，恢复索引 ${idxRows.length} 个`);
+  } finally {
+    await sequelize.query('PRAGMA foreign_keys = ON');
+  }
+  return true;
+}
+
+/**
+ * MySQL/MariaDB：MODIFY COLUMN 将目标数值列改为 VARCHAR
+ * 幂等：列不存在或已是字符类型则跳过
+ * @param {string} table - 表名
+ * @param {Array<{column: string, ddl: string}>} colDefs - 列名与目标列定义
+ */
+async function mysqlColumnsToVarchar(table, colDefs) {
+  const info = await sequelize.query(
+    `SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+    { replacements: [table], type: sequelize.QueryTypes.SELECT }
+  );
+  const typeMap = new Map(info.map(c => [c.COLUMN_NAME, String(c.DATA_TYPE || '').toLowerCase()]));
+
+  for (const { column, ddl } of colDefs) {
+    const cur = typeMap.get(column);
+    if (!cur) {
+      console.log(`    ${table}.${column} 不存在，跳过`);
+      continue;
+    }
+    if (['varchar', 'char', 'text', 'tinytext', 'mediumtext', 'longtext'].includes(cur)) {
+      console.log(`    ${table}.${column} 已是 ${cur.toUpperCase()}，跳过`);
+      continue;
+    }
+    await queryWithTimeout(
+      sequelize.query(`ALTER TABLE \`${table}\` MODIFY COLUMN \`${column}\` ${ddl}`),
+      30000,
+      table
+    );
+    console.log(`    ${table}.${column}: ${cur.toUpperCase()} -> ${ddl}`);
+  }
+}
+
+/**
+ * IPAM 整数字段改字符串存储（治本修复）
+ * 背景：startInt/endInt/ipInt128 原为 DECIMAL(39,0)。SQLite 下 DECIMAL 走 NUMERIC affinity，
+ * 超出 int64 的 39 位整数写入即被转成 REAL（double）——IPv6 128 位整数落库即失真，
+ * 无法从该列本身恢复，只能从 cidr / ipAddress 这两个无损文本列重算回填。
+ * MySQL 不丢精度，但为与模型定义（STRING(50)）对齐，仍统一改为 VARCHAR(50) 字符串存储。
+ * 全程幂等：类型变更先检查当前类型；重算回填比较存量值与计算值，仅不一致才 UPDATE。
+ */
+async function migrateIpamDecimalToString() {
+  const ipam = require('../utils/ipam');
+  const dialect = sequelize.getDialect();
+  const isMysql = dialect === 'mysql' || dialect === 'mariadb';
+
+  /** 存量值归一化为数字字符串用于比较（科学计数法/浮点表示会原样返回，与重算值必然不等 → 触发修复） */
+  const norm = (v) => {
+    if (v === null || v === undefined || v === '') return '';
+    const s = String(v).trim();
+    return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, '') : s;
+  };
+
+  // ===== subnets: startInt / endInt / totalHosts / usableHosts =====
+  if (await tableExists('subnets')) {
+    const columns = await getTableColumns('subnets');
+    if (columns.includes('startInt')) {
+      if (isMysql) {
+        await mysqlColumnsToVarchar('subnets', [
+          { column: 'startInt', ddl: "VARCHAR(50) NOT NULL DEFAULT '0'" },
+          { column: 'endInt', ddl: "VARCHAR(50) NOT NULL DEFAULT '0'" },
+          { column: 'totalHosts', ddl: 'VARCHAR(50) NULL' },
+          { column: 'usableHosts', ddl: 'VARCHAR(50) NULL' },
+        ]);
+      } else {
+        await sqliteRebuildColumnsAsText('subnets', ['startInt', 'endInt', 'totalHosts', 'usableHosts']);
+      }
+
+      // 基于 cidr 重算回填（仅更新存量值与计算值不一致的行）
+      const intCols = ['startInt', 'endInt', 'totalHosts', 'usableHosts'].filter(c => columns.includes(c));
+      const subnets = await sequelize.query(
+        `SELECT subnetId, cidr${intCols.length ? ', ' + intCols.join(', ') : ''} FROM subnets`,
+        { type: sequelize.QueryTypes.SELECT }
+      );
+      let subnetFixed = 0;
+      for (const s of subnets) {
+        try {
+          const parsed = ipam.parseCidr(s.cidr);
+          const expected = {
+            startInt: String(parsed.startInt),
+            endInt: String(parsed.endInt),
+            totalHosts: parsed.totalHostsStr || String(parsed.totalHosts),
+            usableHosts: parsed.usableHostsStr || String(parsed.usableHosts),
+          };
+          const sets = [];
+          const replacements = [];
+          for (const c of intCols) {
+            if (norm(s[c]) !== expected[c]) {
+              sets.push(`${c} = ?`);
+              replacements.push(expected[c]);
+            }
+          }
+          if (sets.length === 0) continue;
+          replacements.push(s.subnetId);
+          await queryWithTimeout(
+            sequelize.query(`UPDATE subnets SET ${sets.join(', ')} WHERE subnetId = ?`, { replacements }),
+            15000,
+            'subnets'
+          );
+          subnetFixed++;
+        } catch (e) {
+          console.log(`    网段 ${s.subnetId} 重算回填跳过: ${e.message}`);
+        }
+      }
+      console.log(`    subnets 重算回填: 检查 ${subnets.length} 条，修正 ${subnetFixed} 条`);
+    } else {
+      console.log('    subnets.startInt 不存在，跳过（由 IPAM IPv6 字段步骤创建）');
+    }
+  }
+
+  // ===== ip_addresses: ipInt128 =====
+  if (await tableExists('ip_addresses')) {
+    const columns = await getTableColumns('ip_addresses');
+    if (columns.includes('ipInt128')) {
+      if (isMysql) {
+        await mysqlColumnsToVarchar('ip_addresses', [
+          { column: 'ipInt128', ddl: 'VARCHAR(50) NULL' },
+        ]);
+      } else {
+        await sqliteRebuildColumnsAsText('ip_addresses', ['ipInt128']);
+      }
+
+      const ips = await sequelize.query(
+        'SELECT ipId, ipAddress, ipInt128 FROM ip_addresses',
+        { type: sequelize.QueryTypes.SELECT }
+      );
+      let ipFixed = 0;
+      let processed = 0;
+      for (const ip of ips) {
+        processed++;
+        try {
+          let int128Str;
+          const ipVer = ipam.detectIpVersion(ip.ipAddress);
+          if (ipVer === 'ipv4') {
+            const parts = String(ip.ipAddress).split('.').map(Number);
+            if (parts.length !== 4 || parts.some(p => isNaN(p) || p < 0 || p > 255)) {
+              throw new Error('IPv4 格式非法');
+            }
+            int128Str = String(((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]);
+          } else {
+            const expanded = ipam.expandIPv6(ip.ipAddress);
+            let val = 0n;
+            for (const seg of expanded) {
+              val = (val << 16n) | BigInt(parseInt(seg, 16));
+            }
+            int128Str = val.toString();
+          }
+          if (norm(ip.ipInt128) === int128Str) continue;
+          await sequelize.query(
+            'UPDATE ip_addresses SET ipInt128 = ? WHERE ipId = ?',
+            { replacements: [int128Str, ip.ipId] }
+          );
+          ipFixed++;
+        } catch (e) {
+          console.log(`    IP ${ip.ipId} (${ip.ipAddress}) 重算跳过: ${e.message}`);
+        }
+        if (processed % 5000 === 0) {
+          console.log(`      ip_addresses 重算进度: ${processed}/${ips.length}，已修正 ${ipFixed}`);
+        }
+      }
+      console.log(`    ip_addresses 重算回填: 检查 ${ips.length} 条，修正 ${ipFixed} 条`);
+    } else {
+      console.log('    ip_addresses.ipInt128 不存在，跳过');
+    }
+  }
+
+  console.log('    IPAM 整数字段改字符串存储完成');
 }
 
 /**

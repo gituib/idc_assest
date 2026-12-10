@@ -46,11 +46,11 @@ const IpAddress = sequelize.define(
       allowNull: true,
       comment: 'IPv4 整数，用于排序和范围查询',
     },
-    /** 通用 128 位整数（IPv6 用此字段，IPv4 也冗余存一份保证排序统一） */
+    /** 通用 128 位整数（字符串存；DECIMAL 在 SQLite 下走 NUMERIC affinity，超大整数写入即失真） */
     ipInt128: {
-      type: DataTypes.DECIMAL(39, 0),
+      type: DataTypes.STRING(50),
       allowNull: true,
-      comment: 'IP 转 128 位整数（DECIMAL 存），IPv4/IPv6 通用',
+      comment: 'IP 转 128 位整数（字符串），IPv4/IPv6 通用',
     },
     status: {
       type: DataTypes.ENUM('free', 'used', 'reserved', 'gateway', 'excluded'),

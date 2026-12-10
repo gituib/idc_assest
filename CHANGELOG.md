@@ -4,6 +4,25 @@
 
 ***
 
+## [2.8.6] - 2026-12-10
+
+### 问题修复
+
+- IPAM：修复 SQLite 下 DECIMAL(39,0) 走 NUMERIC affinity 导致 IPv6 超大整数写入失真的问题，subnets.startInt/endInt 与 ip_addresses.ipInt128 改为字符串列存储
+- IPAM：修复网段树排序在 SQLite 返回 number 时 localeCompare 抛 TypeError，统一改用 BigInt 数值比较
+- IPAM：网段列表与 IP 列表改为 LENGTH + 值双键排序，保证字符串列下的数值升/降序正确
+- 机房管理：修复房间列表 LEFT JOIN Rack 导致分页 total 虚高的问题，findAndCountAll 增加 distinct
+
+### 功能改进
+
+- 数据库迁移：新增 migrateIpamDecimalToString 迁移，SQLite 重建表将目标列改为 TEXT 并从 cidr/ipAddress 重算回填，幂等可重复执行
+
+### 其他
+
+- 升级版本至 2.8.6
+
+***
+
 ## [2.8.5] - 2026-11-24
 
 ### 问题修复

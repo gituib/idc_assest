@@ -62,18 +62,18 @@ const Subnet = sequelize.define(
       allowNull: false,
       comment: '前缀长度（IPv4: 8~32，IPv6: 0~128）',
     },
-    /** 网段范围（用 DECIMAL 存 128 位整数，兼容 IPv4 和 IPv6） */
+    /** 网段范围（字符串存 128 位整数；DECIMAL 在 SQLite 下走 NUMERIC affinity，超大整数写入即失真） */
     startInt: {
-      type: DataTypes.DECIMAL(39, 0),
+      type: DataTypes.STRING(50),
       allowNull: false,
-      defaultValue: 0,
-      comment: '网段起始地址整数（DECIMAL 存 128 位）',
+      defaultValue: '0',
+      comment: '网段起始地址整数（字符串，避免精度丢失）',
     },
     endInt: {
-      type: DataTypes.DECIMAL(39, 0),
+      type: DataTypes.STRING(50),
       allowNull: false,
-      defaultValue: 0,
-      comment: '网段结束地址整数',
+      defaultValue: '0',
+      comment: '网段结束地址整数（字符串）',
     },
     /** 主机数（字符串避免 JavaScript Number 精度丢失，IPv6 /64 开始数量极大） */
     totalHosts: {

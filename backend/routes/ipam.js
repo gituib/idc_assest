@@ -1,7 +1,7 @@
 const logger = require('../utils/logger').module('IPAM');
 const express = require('express');
 const router = express.Router();
-const { Op } = require('sequelize');
+const { Op, fn, col } = require('sequelize');
 const cron = require('node-cron');
 const { Subnet, IpAddress } = require('../models');
 const ipam = require('../utils/ipam');
@@ -69,10 +69,15 @@ function buildSubnetTree(allSubnets, parentId = null) {
       const children = buildSubnetTree(allSubnets, plain.subnetId);
       return { ...plain, children: children.length > 0 ? children : [] };
     })
-    // 先按 ipVersion，再按 startInt 排序（字符串比较 DECIMAL 是对的，因为都是等长数字）
+    // 先按 ipVersion，再按 startInt 数值排序。
+    // DECIMAL(39,0) 在 MySQL 返回 string、SQLite 返回 number，localeCompare 在 number 上会抛 TypeError，
+    // 且变长数字的字典序本身也是错的，统一转 BigInt 做数值比较（与 /conflicts 保持一致）
     .sort((a, b) => {
       if (a.ipVersion !== b.ipVersion) return a.ipVersion === 'ipv4' ? -1 : 1;
-      return (a.startInt || '0').localeCompare(b.startInt || '0');
+      const ai = BigInt(a.startInt || 0);
+      const bi = BigInt(b.startInt || 0);
+      if (ai === bi) return 0;
+      return ai < bi ? -1 : 1;
     });
 }
 
@@ -271,7 +276,10 @@ router.get('/conflicts', async (req, res) => {
 
 router.get('/subnets', async (req, res) => {
   try {
-    const subnets = await Subnet.findAll({ order: [['ipVersion', 'ASC'], ['startInt', 'ASC']] });
+    // startInt 为字符串列，LENGTH+值 双键实现数值序（MySQL/SQLite 均支持）
+    const subnets = await Subnet.findAll({
+      order: [['ipVersion', 'ASC'], [fn('LENGTH', col('startInt')), 'ASC'], ['startInt', 'ASC']],
+    });
 
     // 单次 SQL 批量聚合所有网段的 IP 状态统计（替代 N+1 查询）
     const subnetIds = subnets.map(s => s.subnetId);
@@ -658,9 +666,11 @@ router.get('/subnets/:id/ips', async (req, res) => {
 
     const { page = 1, pageSize = 50, status, keyword, sortOrder = 'asc' } = req.query;
 
-    // IPv6 按 ipInt128 排序，IPv4 按 ipInt
-    const sortBy = subnet.ipVersion === 'ipv6' ? 'ipInt128' : 'ipInt';
-    const order = [[sortBy, sortOrder === 'desc' ? 'DESC' : 'ASC']];
+    // IPv6 按 ipInt128（字符串列，LENGTH+值 双键实现数值序），IPv4 按 ipInt（BIGINT 数值列）
+    const dir = sortOrder === 'desc' ? 'DESC' : 'ASC';
+    const order = subnet.ipVersion === 'ipv6'
+      ? [[fn('LENGTH', col('ipInt128')), dir], ['ipInt128', dir]]
+      : [['ipInt', dir]];
 
     const where = { subnetId: subnet.subnetId };
     if (status) where.status = status;
@@ -1058,8 +1068,9 @@ router.get('/ips', async (req, res) => {
       ];
     }
 
-    // 全局查询按 ipInt128 排序（兼容 IPv4 和 IPv6）
-    const order = [['ipInt128', sortOrder === 'desc' ? 'DESC' : 'ASC']];
+    // 全局查询按 ipInt128 排序（兼容 IPv4 和 IPv6）；字符串列用 LENGTH+值 双键实现数值序
+    const dir = sortOrder === 'desc' ? 'DESC' : 'ASC';
+    const order = [[fn('LENGTH', col('ipInt128')), dir], ['ipInt128', dir]];
     const offset = (page - 1) * pageSize;
 
     const { count, rows } = await IpAddress.findAndCountAll({

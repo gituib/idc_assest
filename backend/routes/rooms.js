@@ -23,7 +23,9 @@ router.get('/', requirePermission('room:view'), async (req, res) => {
     const pageSize = parseInt(req.query.pageSize) || 100;
     const offset = (page - 1) * pageSize;
 
+    // distinct: true 使 count 按 Room 主键去重，避免 LEFT JOIN Rack 后行数被复制导致 total 虚高
     const { count, rows } = await Room.findAndCountAll({
+      distinct: true,
       include: [{ model: Rack, attributes: ['rackId', 'name'] }],
       offset: offset,
       limit: pageSize,
